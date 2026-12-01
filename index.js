@@ -16,30 +16,57 @@ router.get('/', async (_, env) => {
   return json(data)
 })
 
-const getOrCreateImage = async (env) => {
-  const today = new Date().getDay()
+// This runs on every request, so a failing image must not be retried each
+// time: that burns the free daily Workers AI quota within hours.
+const MAX_IMAGE_ATTEMPTS = 3
+const MIN_MINUTES_BETWEEN_ATTEMPTS = 30
 
+const getOrCreateImage = async (env) => {
   const dateKey = getDateKey()
   try {
     const storedMenu = await env.budakitchen.get(dateKey, { type: 'json' })
+    if (!storedMenu || storedMenu.image) return
 
-    if (!storedMenu.image) {
+    const attempts = storedMenu.imageAttempts ?? 0
+    const minutesSinceLastAttempt =
+      (Date.now() - (storedMenu.imageAttemptAt ?? 0)) / 60000
+    if (
+      attempts >= MAX_IMAGE_ATTEMPTS ||
+      minutesSinceLastAttempt < MIN_MINUTES_BETWEEN_ATTEMPTS
+    ) {
+      return
+    }
+
+    // Claim the attempt before the slow AI calls, so concurrent requests
+    // (for example several RSS readers at once) skip instead of piling on.
+    storedMenu.imageAttempts = attempts + 1
+    storedMenu.imageAttemptAt = Date.now()
+    await env.budakitchen.put(dateKey, JSON.stringify(storedMenu), expiration)
+
+    if (!storedMenu.enmenu) {
       const translations = await Promise.all(
         storedMenu.menu.map((item) => translate(item, env)),
       )
-      storedMenu.enmenu = translations
-      // Pick a random translated item, keeping index in sync
-      const randomIndex = Math.floor(Math.random() * translations.length)
-      const pickedItem = translations[randomIndex]
-      const image = await generateImage(pickedItem, env)
-      if (image) {
-        storedMenu.image = image
+      // translate() falls back to the Dutch text on error. Only keep the
+      // result if something actually got translated, so a failed run is
+      // retried on the next attempt.
+      if (translations.some((t, i) => t !== storedMenu.menu[i])) {
+        storedMenu.enmenu = translations
         await env.budakitchen.put(
           dateKey,
           JSON.stringify(storedMenu),
           expiration,
         )
       }
+    }
+
+    // Pick a random item for the image, in English when available
+    const items = storedMenu.enmenu ?? storedMenu.menu
+    const pickedItem = items[Math.floor(Math.random() * items.length)]
+    const image = await generateImage(pickedItem, env)
+    if (image) {
+      storedMenu.image = image
+      await env.budakitchen.put(dateKey, JSON.stringify(storedMenu), expiration)
     }
   } catch (e) {
     console.log('Error', e)
